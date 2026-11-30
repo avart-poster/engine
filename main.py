@@ -4390,6 +4390,147 @@ def send_customer_confirmation(order_id, gift_attachments=None):
 
 
 
+# --------------------------------------------------
+# SHIPMONDO – KUN KLADDER, ALDRIG AUTOMATISK LABELKØB
+# --------------------------------------------------
+
+def avart_shipmondo_payload(order):
+    """Overfør den gemte leveringsadresse; gæt aldrig kundens pakkeshop."""
+    if order.get("payment_status") != "paid":
+        raise ValueError("Kun betalte ordrer må overføres til Shipmondo.")
+    receiver = {
+        "type": "receiver",
+        "name": order.get("shipping_name") or order.get("customer_name") or "",
+        "address1": order.get("shipping_address") or "",
+        "postal_code": str(order.get("shipping_postal_code") or ""),
+        "city": order.get("shipping_city") or "",
+        "country_code": order.get("shipping_country") or "DK",
+    }
+    if not all(str(receiver[key]).strip() for key in ("name", "address1", "postal_code", "city")):
+        raise ValueError("Leveringsadressen mangler oplysninger; kontrollér ordren før overførsel.")
+    for target, source in (("email", "customer_email"), ("phone", "customer_phone")):
+        if order.get(source):
+            receiver[target] = order[source]
+    product = os.environ.get("SHIPMONDO_PRODUCT_CODE", "").strip()
+    if not product:
+        raise ValueError("SHIPMONDO_PRODUCT_CODE mangler på Render.")
+    return {
+        "product_code": product,
+        "reference": order["order_number"],
+        "contents": "AVART plakater",
+        "parties": [receiver],
+    }
+
+
+def avart_shipmondo_request(payload):
+    """Officiel v3 API. Ingen retries på POST: et mistet svar kan være oprettet."""
+    import base64
+    from urllib.request import Request as UrlRequest
+    user = os.environ.get("SHIPMONDO_API_USER", "")
+    key = os.environ.get("SHIPMONDO_API_KEY", "")
+    if not user or not key:
+        raise ValueError("Shipmondo-adgang mangler på Render.")
+    token = base64.b64encode(f"{user}:{key}".encode("utf-8")).decode("ascii")
+    request = UrlRequest(
+        "https://app.shipmondo.com/api/public/v3/shipment_drafts",
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers={"Authorization": f"Basic {token}", "Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    with urlopen(request, timeout=12) as response:
+        result = json.loads(response.read().decode("utf-8"))
+    draft_id = result.get("id") if isinstance(result, dict) else None
+    if not isinstance(draft_id, int) or isinstance(draft_id, bool) or draft_id <= 0:
+        raise RuntimeError("Shipmondo svarede uden kladde-ID; kontrollér kladder manuelt.")
+    return draft_id
+
+
+def avart_export_shipmondo(order_id):
+    """Idempotent eksport efter betaling, ikke under kundens Checkout.
+
+    'creating' gemmes før netværkskaldet. Ved timeout, serverfejl eller tabt
+    DB-kvittering genoprettes kladden aldrig automatisk. Kontrollér først
+    Shipmondo efter ordrenummer, så samme ordre ikke giver dobbeltkladden.
+    """
+    if os.environ.get("SHIPMONDO_ENABLED") != "1":
+        return "disabled"
+    from urllib.error import HTTPError
+    connection = None
+    acquired = False
+    lock_name = f"avart_shipmondo_{int(order_id)}"
+    try:
+        connection = get_db_connection()
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT GET_LOCK(%s, 2) AS acquired", (lock_name,))
+            acquired = (cursor.fetchone() or {}).get("acquired") == 1
+            if not acquired:
+                return "busy"
+            cursor.execute("SELECT * FROM orders WHERE id=%s", (order_id,))
+            order = cursor.fetchone()
+            if not order or order.get("payment_status") != "paid":
+                return "not_paid"
+            cursor.execute("SELECT id FROM order_items WHERE order_id=%s LIMIT 1", (order_id,))
+            if not cursor.fetchone():
+                return "no_posters"
+            cursor.execute("SELECT status FROM avart_shipmondo_exports WHERE order_id=%s", (order_id,))
+            previous = cursor.fetchone()
+            if previous and previous["status"] != "pending":
+                return previous["status"]
+            payload = avart_shipmondo_payload(order)
+            if not os.environ.get("SHIPMONDO_API_USER") or not os.environ.get("SHIPMONDO_API_KEY"):
+                raise ValueError("Shipmondo-adgang mangler på Render.")
+            cursor.execute(
+                "INSERT INTO avart_shipmondo_exports (order_id, status) VALUES (%s, 'creating') "
+                "ON DUPLICATE KEY UPDATE status='creating', error_text=NULL, updated_at=NOW()",
+                (order_id,),
+            )
+        connection.commit()
+        try:
+            draft_id = avart_shipmondo_request(payload)
+        except Exception as error:
+            status = "needs_review"
+            detail = f"{type(error).__name__}: kontrollér Shipmondo før genforsøg."
+            if isinstance(error, HTTPError):
+                body = error.read().decode("utf-8", errors="replace")[:4000]
+                detail = f"Shipmondo HTTP {error.code}: {body}"
+                if error.code in (400, 401, 403, 404, 422, 429):
+                    status = "rejected"
+                # Provider status/body gemmes kun i den private database, ikke i browseren.
+                print(f"AVART SHIPMONDO HTTP {error.code}: order_id={int(order_id)}", flush=True)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "UPDATE avart_shipmondo_exports SET status=%s, error_text=%s, updated_at=NOW() WHERE order_id=%s",
+                    (status, detail, order_id),
+                )
+            connection.commit()
+            print(f"AVART SHIPMONDO NEEDS REVIEW: order_id={int(order_id)} status={status}", flush=True)
+            return status
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "UPDATE avart_shipmondo_exports SET status='sent', draft_id=%s, error_text=NULL, "
+                "sent_at=NOW(), updated_at=NOW() WHERE order_id=%s",
+                (draft_id, order_id),
+            )
+        connection.commit()
+        print(f"AVART SHIPMONDO DRAFT SENT: order_id={int(order_id)} draft_id={draft_id}", flush=True)
+        return "sent"
+    except Exception as error:
+        if connection:
+            connection.rollback()
+        # Ingen adresser, kontaktdata eller API-nøgler i loggen.
+        print(f"AVART SHIPMONDO NEEDS REVIEW: order_id={int(order_id)} error_type={type(error).__name__}", flush=True)
+        return "needs_review"
+    finally:
+        if connection:
+            if acquired:
+                try:
+                    with connection.cursor() as cursor:
+                        cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                except Exception:
+                    pass
+            connection.close()
+
+
 def send_production_email(order_id):
     """Sender produktionsfiler og leveringsoplysninger til trykkeriet."""
 
@@ -5240,6 +5381,9 @@ async def stripe_webhook(request: Request):
         if connection:
             connection.close()
             
+    # Fejl hos Shipmondo må aldrig forhindre kundemail eller produktionsmail.
+    avart_export_shipmondo(int(order["id"]))
+
     try:
         send_production_email(int(order["id"]))
         print(
