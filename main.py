@@ -4393,11 +4393,27 @@ def send_customer_confirmation(order_id, gift_attachments=None):
 # --------------------------------------------------
 # SHIPMONDO – KUN KLADDER, ALDRIG AUTOMATISK LABELKØB
 # --------------------------------------------------
-
 def avart_shipmondo_payload(order):
-    """Overfør den gemte leveringsadresse; gæt aldrig kundens pakkeshop."""
+    """Overfør afsenderen og den gemte leveringsadresse til Shipmondo."""
     if order.get("payment_status") != "paid":
         raise ValueError("Kun betalte ordrer må overføres til Shipmondo.")
+
+    sender = {
+        "type": "sender",
+        "country_code": "DK",
+    }
+    sender_fields = {
+        "name": "SHIPMONDO_SENDER_NAME",
+        "address1": "SHIPMONDO_SENDER_ADDRESS",
+        "postal_code": "SHIPMONDO_SENDER_POSTAL_CODE",
+        "city": "SHIPMONDO_SENDER_CITY",
+    }
+    for field, env_name in sender_fields.items():
+        value = os.environ.get(env_name, "").strip()
+        if not value:
+            raise ValueError(f"{env_name} mangler på Render.")
+        sender[field] = value
+
     receiver = {
         "type": "receiver",
         "name": order.get("shipping_name") or order.get("customer_name") or "",
@@ -4406,19 +4422,27 @@ def avart_shipmondo_payload(order):
         "city": order.get("shipping_city") or "",
         "country_code": order.get("shipping_country") or "DK",
     }
-    if not all(str(receiver[key]).strip() for key in ("name", "address1", "postal_code", "city")):
-        raise ValueError("Leveringsadressen mangler oplysninger; kontrollér ordren før overførsel.")
+    if not all(
+        str(receiver[field]).strip()
+        for field in ("name", "address1", "postal_code", "city")
+    ):
+        raise ValueError(
+            "Leveringsadressen mangler oplysninger; kontrollér ordren før overførsel."
+        )
+
     for target, source in (("email", "customer_email"), ("phone", "customer_phone")):
         if order.get(source):
             receiver[target] = order[source]
+
     product = os.environ.get("SHIPMONDO_PRODUCT_CODE", "").strip()
     if not product:
         raise ValueError("SHIPMONDO_PRODUCT_CODE mangler på Render.")
+
     return {
         "product_code": product,
         "reference": order["order_number"],
         "contents": "AVART plakater",
-        "parties": [receiver],
+        "parties": [sender, receiver],
     }
 
 
