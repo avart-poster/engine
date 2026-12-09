@@ -4127,14 +4127,12 @@ async def create_checkout_session(data: dict):
             status_code=500,
         )
 
-def send_order_email(to_email, subject, body, attachments=None, cc_email=None):
+def send_order_email(to_email, subject, body, attachments=None):
     """Sender en e-mail fra AVARTs ordremail."""
 
     message = EmailMessage()
     message["From"] = os.environ["SMTP_USER"]
     message["To"] = to_email
-    if cc_email and cc_email.casefold() != to_email.strip().casefold():
-        message["Cc"] = cc_email
     message["Subject"] = subject
     message.set_content(body)
 
@@ -4645,8 +4643,20 @@ De trykklare PDF-filer er vedhæftet.
             f"AVART – Produktionsordre {order['order_number']}",
             body,
             attachments,
-            cc_email="order@avart.dk",
         )
+
+        # Separat kopi til AVART, så ordren altid lander i order@avart.dk's indbakke.
+        # En fejl her må ikke stoppe ordren eller sende produktionsmailen igen.
+        if os.environ["PRODUCTION_EMAIL"].strip().casefold() != "order@avart.dk":
+            try:
+                send_order_email(
+                    "order@avart.dk",
+                    f"AVART – Kopi af produktionsordre {order['order_number']}",
+                    body,
+                    attachments,
+                )
+            except Exception as copy_error:
+                print("AVART: kopi til order@avart.dk fejlede:", copy_error)
 
         with connection.cursor() as cursor:
             cursor.execute(
