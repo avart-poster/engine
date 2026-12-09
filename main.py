@@ -1172,6 +1172,29 @@ def get_significant_inner_contours(
 
     return inner_contours
 
+def smooth_pixel_steps(pts: np.ndarray, sigma: float = 1.6) -> np.ndarray:
+    """Udglat en åben polylinje med decimaler; endepunkter fastholdes."""
+    n = len(pts)
+    radius = int(round(sigma * 3))
+    if n < 2 * radius + 3:
+        return pts
+    k = np.arange(-radius, radius + 1, dtype=np.float64)
+    w = np.exp(-(k ** 2) / (2 * sigma ** 2))
+    w /= w.sum()
+    padded = np.vstack([
+        np.repeat(pts[:1], radius, axis=0),
+        pts,
+        np.repeat(pts[-1:], radius, axis=0),
+    ])
+    out = np.column_stack([
+        np.convolve(padded[:, 0], w, mode="valid"),
+        np.convolve(padded[:, 1], w, mode="valid"),
+    ])
+    out[0] = pts[0]
+    out[-1] = pts[-1]
+    return out
+
+
 def contour_to_svg(
     contour: np.ndarray,
     width: int,
@@ -1265,6 +1288,11 @@ def contour_to_svg(
     
     if len(pts) < 3:
         raise ValueError("Contour too small")
+
+    # Fjern pixel-trappetrin fra heltalsafrundingen med en
+    # let Gauss-udjævning i decimaltal. Små trin (1-2 px)
+    # forsvinder, mens næse, mund og øjne bevares.
+    pts = smooth_pixel_steps(pts)
     
     d = [
         f"M {pts[0][0]:.2f} {pts[0][1]:.2f}"
